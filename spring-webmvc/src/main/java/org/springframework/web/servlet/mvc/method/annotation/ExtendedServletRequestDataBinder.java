@@ -16,11 +16,20 @@
 
 package org.springframework.web.servlet.mvc.method.annotation;
 
+import java.beans.PropertyDescriptor;
+import java.security.ProtectionDomain;
 import java.util.Map;
 import javax.servlet.ServletRequest;
 
+import org.springframework.beans.BeanUtils;
+import org.springframework.beans.BeanWrapper;
+import org.springframework.beans.BeanWrapperImpl;
 import org.springframework.beans.MutablePropertyValues;
+import org.springframework.beans.NotWritablePropertyException;
+import org.springframework.beans.PropertyAccessorUtils;
 import org.springframework.lang.Nullable;
+import org.springframework.validation.AbstractPropertyBindingResult;
+import org.springframework.validation.BeanPropertyBindingResult;
 import org.springframework.web.bind.ServletRequestDataBinder;
 import org.springframework.web.servlet.HandlerMapping;
 
@@ -56,6 +65,24 @@ public class ExtendedServletRequestDataBinder extends ServletRequestDataBinder {
 
 
 	/**
+	 * Bind through a {@link BeanWrapper} that hides the same properties as the
+	 * spring-beans {@code CachedIntrospectionResults} fix for CVE-2022-22965:
+	 * only name variants on {@link Class}, and no {@code ClassLoader} or
+	 * {@code ProtectionDomain} typed properties on any bean.
+	 */
+	@Override
+	protected AbstractPropertyBindingResult createBeanPropertyBindingResult() {
+		AbstractPropertyBindingResult defaults = super.createBeanPropertyBindingResult();
+		BeanPropertyBindingResult result = new RestrictedBeanPropertyBindingResult(getTarget(),
+				getObjectName(), isAutoGrowNestedPaths(), getAutoGrowCollectionLimit());
+		if (getConversionService() != null) {
+			result.initConversion(getConversionService());
+		}
+		result.setMessageCodesResolver(defaults.getMessageCodesResolver());
+		return result;
+	}
+
+	/**
 	 * Merge URI variables into the property values to use for data binding.
 	 */
 	@Override
@@ -75,6 +102,67 @@ public class ExtendedServletRequestDataBinder extends ServletRequestDataBinder {
 					mpvs.addPropertyValue(name, value);
 				}
 			});
+		}
+	}
+
+
+
+	@SuppressWarnings("serial")
+	private static class RestrictedBeanPropertyBindingResult extends BeanPropertyBindingResult {
+
+		RestrictedBeanPropertyBindingResult(@Nullable Object target, String objectName,
+				boolean autoGrowNestedPaths, int autoGrowCollectionLimit) {
+
+			super(target, objectName, autoGrowNestedPaths, autoGrowCollectionLimit);
+		}
+
+		@Override
+		protected BeanWrapper createBeanWrapper() {
+			if (getTarget() == null) {
+				throw new IllegalStateException("Cannot access properties on null bean instance '" + getObjectName() + "'");
+			}
+			return new RestrictedBeanWrapper(getTarget());
+		}
+	}
+
+
+	private static class RestrictedBeanWrapper extends BeanWrapperImpl {
+
+		RestrictedBeanWrapper(Object object) {
+			super(object);
+		}
+
+		RestrictedBeanWrapper(Object object, String nestedPath, RestrictedBeanWrapper parent) {
+			super(object, nestedPath, parent.getWrappedInstance());
+			setExtractOldValueForEditor(parent.isExtractOldValueForEditor());
+			setAutoGrowNestedPaths(parent.isAutoGrowNestedPaths());
+			setAutoGrowCollectionLimit(parent.getAutoGrowCollectionLimit());
+			setConversionService(parent.getConversionService());
+		}
+
+		@Override
+		protected BeanWrapperImpl newNestedPropertyAccessor(Object object, String nestedPath) {
+			return new RestrictedBeanWrapper(object, nestedPath, this);
+		}
+
+		@Override
+		protected BeanWrapperImpl getPropertyAccessorForPropertyPath(String propertyPath) {
+			int pos = PropertyAccessorUtils.getFirstNestedPropertySeparatorIndex(propertyPath);
+			String property = PropertyAccessorUtils.getPropertyName(pos > -1 ? propertyPath.substring(0, pos) : propertyPath);
+			PropertyDescriptor pd = BeanUtils.getPropertyDescriptor(getWrappedClass(), property);
+			if (pd != null && isHidden(pd)) {
+				throw new NotWritablePropertyException(getRootClass(), getNestedPath() + property,
+						"Bean property '" + property + "' is not exposed for data binding");
+			}
+			return (BeanWrapperImpl) super.getPropertyAccessorForPropertyPath(propertyPath);
+		}
+
+		private boolean isHidden(PropertyDescriptor pd) {
+			if (Class.class == getWrappedClass() && !"name".equals(pd.getName()) && !pd.getName().endsWith("Name")) {
+				return true;
+			}
+			Class<?> type = pd.getPropertyType();
+			return (type != null && (ClassLoader.class.isAssignableFrom(type) || ProtectionDomain.class.isAssignableFrom(type)));
 		}
 	}
 
