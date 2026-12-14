@@ -16,6 +16,8 @@
 
 package org.springframework.web.servlet.view.script;
 
+import java.io.IOException;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -36,6 +38,8 @@ import org.junit.rules.ExpectedException;
 import org.springframework.beans.DirectFieldAccessor;
 import org.springframework.context.ApplicationContextException;
 import org.springframework.context.support.StaticApplicationContext;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.test.MockHttpServletRequest;
@@ -215,18 +219,205 @@ public class ScriptTemplateViewTests {
 		this.view.setUrl("org/springframework/web/servlet/view/script/empty.txt");
 		this.view.render(model, request, response);
 		assertEquals("foo", response.getContentAsString());
+		DirectFieldAccessor viewAccessor = new DirectFieldAccessor(this.view);
+		String[] resourceLoaderPaths = (String[]) viewAccessor.getPropertyValue("resourceLoaderPaths");
+		assertArrayEquals(new String[] {"classpath:"}, resourceLoaderPaths);
 
 		response = new MockHttpServletResponse();
 		this.view.setResourceLoaderPath("classpath:org/springframework/web/servlet/view/script/");
 		this.view.setUrl("empty.txt");
 		this.view.render(model, request, response);
 		assertEquals("foo", response.getContentAsString());
+		resourceLoaderPaths = (String[]) viewAccessor.getPropertyValue("resourceLoaderPaths");
+		assertArrayEquals(new String[] {"classpath:org/springframework/web/servlet/view/script/"}, resourceLoaderPaths);
 
 		response = new MockHttpServletResponse();
 		this.view.setResourceLoaderPath("classpath:org/springframework/web/servlet/view/script");
 		this.view.setUrl("empty.txt");
 		this.view.render(model, request, response);
 		assertEquals("foo", response.getContentAsString());
+		resourceLoaderPaths = (String[]) viewAccessor.getPropertyValue("resourceLoaderPaths");
+		assertArrayEquals(new String[] {"classpath:org/springframework/web/servlet/view/script/"}, resourceLoaderPaths);
+	}
+
+	@Test  // gh-35933
+	public void getResourceIsRestrictedToResourceLoaderPath() throws Exception {
+		MockServletContext servletContext = new MockServletContext();
+		this.wac.setServletContext(servletContext);
+		this.wac.refresh();
+		this.view.setEngine(mock(InvocableScriptEngine.class));
+		this.configurer.setRenderFunction("render");
+		this.view.setResourceLoaderPath("classpath:org/springframework/web/servlet/view/script/");
+		this.view.setApplicationContext(this.wac);
+
+		// A template that really is under the configured location still resolves.
+		assertNotNull(this.view.getResource("empty.txt"));
+
+		// "log4j2-test.xml" sits at the classpath root, i.e. outside the configured location.
+		for (String location : escapeLocations("log4j2-test.xml")) {
+			assertNull(location, this.view.getResource(location));
+		}
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceWithDefaultResourceLoaderPathRejectsUrlLocations() throws Exception {
+		MockServletContext servletContext = new MockServletContext();
+		this.wac.setServletContext(servletContext);
+		this.wac.refresh();
+		this.view.setEngine(mock(InvocableScriptEngine.class));
+		this.configurer.setRenderFunction("render");
+		this.view.setApplicationContext(this.wac);
+
+		// Templates on the class path are still resolved through the default "classpath:" location.
+		assertNotNull(this.view.getResource("log4j2-test.xml"));
+		assertNotNull(this.view.getResource("org/springframework/web/servlet/view/script/empty.txt"));
+		assertNotNull(this.view.getResource("/org/springframework/web/servlet/view/script/empty.txt"));
+
+		// Absolute locations are no longer resolved against an implicit "" root.
+		String fileUrl = new ClassPathResource("log4j2-test.xml").getURL().toString();
+		assertNull(this.view.getResource(fileUrl));
+		assertNull(this.view.getResource("url:" + fileUrl));
+		assertNull(this.view.getResource("/" + fileUrl));
+		assertNull(this.view.getResource("file:/etc/passwd"));
+		assertNull(this.view.getResource("file:///etc/passwd"));
+		assertNull(this.view.getResource("classpath:log4j2-test.xml"));
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceIsRestrictedToFileResourceLoaderPath() throws Exception {
+		MockServletContext servletContext = new MockServletContext();
+		this.wac.setServletContext(servletContext);
+		this.wac.refresh();
+		String scriptDirectoryUrl = scriptDirectoryUrl();
+		this.view.setEngine(mock(InvocableScriptEngine.class));
+		this.configurer.setRenderFunction("render");
+		this.view.setResourceLoaderPath(scriptDirectoryUrl);
+		this.view.setApplicationContext(this.wac);
+
+		// Templates that really are under the configured location still resolve.
+		assertNotNull(this.view.getResource("empty.txt"));
+		assertNotNull(this.view.getResource("nashorn/template.html"));
+		assertNotNull(this.view.getResource("nashorn//template.html"));
+
+		// Sanity check: the traversal target does exist, one level above the configured location.
+		String outsideUrl = new URL(new URL(scriptDirectoryUrl), "../testviews.properties").toString();
+		assertTrue(new UrlResource(outsideUrl).exists());
+		assertTrue(new UrlResource(scriptDirectoryUrl + "%2e%2e/testviews.properties").exists());
+
+		List<String> locations = new ArrayList<>();
+		locations.add("../testviews.properties");
+		locations.add("nashorn/../../testviews.properties");
+		locations.add("/../testviews.properties");
+		locations.add("  /  /../testviews.properties");
+		locations.add("..\\testviews.properties");
+		locations.add("nashorn\\..\\..\\testviews.properties");
+		locations.add("%2e%2e/testviews.properties");
+		locations.add("%252e%252e/testviews.properties");
+		locations.add("%2e%2e%2ftestviews.properties");
+		locations.add("nashorn/%2e%2e%5c%2e%2e%5ctestviews.properties");
+		locations.add(outsideUrl);
+		locations.add("url:" + outsideUrl);
+		locations.add(scriptDirectoryUrl + "../testviews.properties");
+		locations.add(scriptDirectoryUrl + "%2e%2e/testviews.properties");
+		for (String location : locations) {
+			assertNull(location, this.view.getResource(location));
+		}
+	}
+
+	@Test  // CVE-2026-22737
+	public void renderRejectsTemplateOutsideResourceLoaderPath() throws Exception {
+		MockServletContext servletContext = new MockServletContext();
+		this.wac.setServletContext(servletContext);
+		this.wac.refresh();
+		MockHttpServletRequest request = new MockHttpServletRequest();
+		request.setAttribute(DispatcherServlet.WEB_APPLICATION_CONTEXT_ATTRIBUTE, this.wac);
+		InvocableScriptEngine engine = mock(InvocableScriptEngine.class);
+		when(engine.invokeFunction(any(), any(), any(), any())).thenReturn("foo");
+		this.view.setEngine(engine);
+		this.view.setRenderFunction("render");
+		this.view.setResourceLoaderPath("classpath:org/springframework/web/servlet/view/script/");
+		this.view.setUrl(new ClassPathResource("log4j2-test.xml").getURL().toString());
+		this.view.setApplicationContext(this.wac);
+
+		assertFalse(this.view.checkResource(Locale.ENGLISH));
+		Map<String, Object> model = new HashMap<>();
+		this.expectedException.expect(IllegalStateException.class);
+		this.expectedException.expectMessage("Template resource");
+		this.view.render(model, request, new MockHttpServletResponse());
+	}
+
+	@Test  // CVE-2026-22737
+	public void loadScriptsRejectsScriptOutsideResourceLoaderPath() throws Exception {
+		this.view.setEngine(mock(InvocableScriptEngine.class));
+		this.view.setRenderFunction("render");
+		this.view.setResourceLoaderPath("classpath:org/springframework/web/servlet/view/script/");
+		this.view.setScripts(new ClassPathResource("log4j2-test.xml").getURL().toString());
+		this.expectedException.expect(IllegalStateException.class);
+		this.expectedException.expectMessage("not found");
+		this.view.setApplicationContext(this.wac);
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceRejectsWebInfAndMetaInfLocations() throws Exception {
+		MockServletContext servletContext = new MockServletContext();
+		this.wac.setServletContext(servletContext);
+		this.wac.refresh();
+		this.view.setEngine(mock(InvocableScriptEngine.class));
+		this.configurer.setRenderFunction("render");
+		this.view.setApplicationContext(this.wac);
+
+		// Sanity check: the WebJars script exists under the default "classpath:" location
+		assertTrue(new ClassPathResource("META-INF/resources/webjars/sealtest/1.0/sealtest.js").exists());
+
+		assertNull(this.view.getResource("/META-INF/resources/webjars/sealtest/1.0/sealtest.js"));
+		assertNull(this.view.getResource("META-INF/resources/webjars/sealtest/1.0/sealtest.js"));
+		assertNull(this.view.getResource("/%4DETA-INF/resources/webjars/sealtest/1.0/sealtest.js"));
+		assertNull(this.view.getResource("/WEB-INF/views/template.html"));
+	}
+
+	@Test  // CVE-2026-22737
+	public void getResourceRejectsClassPathRootWithNarrowedResourceLoaderPath() throws Exception {
+		MockServletContext servletContext = new MockServletContext();
+		this.wac.setServletContext(servletContext);
+		this.wac.refresh();
+		this.view.setEngine(mock(InvocableScriptEngine.class));
+		this.configurer.setRenderFunction("render");
+		this.view.setResourceLoaderPath("classpath:org/springframework/web/servlet/view/script/");
+		this.view.setApplicationContext(this.wac);
+
+		// Sanity check: these exist at the class path root, reachable before via the implicit "" root
+		assertTrue(new ClassPathResource("log4j2-test.xml").exists());
+		assertTrue(new ClassPathResource("META-INF/resources/webjars/sealtest/1.0/sealtest.js").exists());
+
+		assertNull(this.view.getResource("classpath:log4j2-test.xml"));
+		assertNull(this.view.getResource("classpath:/log4j2-test.xml"));
+		assertNull(this.view.getResource("/META-INF/resources/webjars/sealtest/1.0/sealtest.js"));
+		assertNull(this.view.getResource("classpath:META-INF/resources/webjars/sealtest/1.0/sealtest.js"));
+	}
+
+	/**
+	 * Directory traversal vectors trying to reach {@code target}, which is expected
+	 * to live outside the configured {@code resourceLoaderPath}.
+	 */
+	private static List<String> escapeLocations(String target) throws IOException {
+		List<String> locations = new ArrayList<>();
+		locations.add("/" + target);
+		locations.add(target);
+		locations.add("../" + target);
+		locations.add("../../../../../../" + target);
+		locations.add("..\\..\\..\\..\\..\\..\\" + target);
+		locations.add("..%2f..%2f..%2f..%2f..%2f..%2f" + target);
+		locations.add("%252e%252e%252f%252e%252e%252f%252e%252e%252f%252e%252e%252f" + target);
+		locations.add("classpath:/" + target);
+		locations.add(new ClassPathResource(target).getURL().toString());
+		return locations;
+	}
+
+	private String scriptDirectoryUrl() {
+		// Derived from a known resource so that the "file:" URL points at the test resources
+		// output directory rather than at the (same-named) test classes directory.
+		String url = getClass().getResource("/org/springframework/web/servlet/view/script/empty.txt").toString();
+		return url.substring(0, url.lastIndexOf("empty.txt"));
 	}
 
 	@Test // SPR-13379
