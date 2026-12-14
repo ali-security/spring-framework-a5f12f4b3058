@@ -238,6 +238,57 @@ public class ReactiveTypeHandlerTests {
 	}
 
 	@Test
+	public void writeServerSentEventsWithMultiLineData() throws Exception {
+
+		this.servletRequest.addHeader("Accept", "text/event-stream");
+		EmitterProcessor<String> processor = EmitterProcessor.create();
+		SseEmitter sseEmitter = (SseEmitter) handleValue(processor, Flux.class, forClass(String.class));
+
+		EmitterHandler emitterHandler = new EmitterHandler();
+		sseEmitter.initialize(emitterHandler);
+
+		processor.onNext("foo\nevent:evil\rid:666\r\n\r\ndata:bar");
+		processor.onComplete();
+
+		assertEquals("data:foo\ndata:event:evil\ndata:id:666\ndata:\ndata:data:bar\n\n",
+				emitterHandler.getValuesAsText());
+	}
+
+	@Test
+	public void writeServerSentEventsWithBuilderAndMultiLineFields() throws Exception {
+
+		ResolvableType type = ResolvableType.forClassWithGenerics(ServerSentEvent.class, String.class);
+
+		EmitterProcessor<ServerSentEvent<?>> processor = EmitterProcessor.create();
+		SseEmitter sseEmitter = (SseEmitter) handleValue(processor, Flux.class, type);
+
+		EmitterHandler emitterHandler = new EmitterHandler();
+		sseEmitter.initialize(emitterHandler);
+
+		processor.onNext(ServerSentEvent.builder("foo\r\nevent:evil\n\ndata:bar").id("1").comment("a\rb").build());
+		processor.onComplete();
+
+		assertEquals("id:1\ndata:foo\ndata:event:evil\ndata:\ndata:data:bar\n:a\n:b\n\n",
+				emitterHandler.getValuesAsText());
+	}
+
+	@Test
+	public void writeServerSentEventsWithBuilderRejectsMultiLineId() throws Exception {
+
+		ResolvableType type = ResolvableType.forClassWithGenerics(ServerSentEvent.class, String.class);
+
+		EmitterProcessor<ServerSentEvent<?>> processor = EmitterProcessor.create();
+		SseEmitter sseEmitter = (SseEmitter) handleValue(processor, Flux.class, type);
+
+		EmitterHandler emitterHandler = new EmitterHandler();
+		sseEmitter.initialize(emitterHandler);
+
+		processor.onNext(ServerSentEvent.builder("foo").id("1\nevent:evil").build());
+
+		assertEquals(Collections.emptyList(), emitterHandler.getValues());
+	}
+
+	@Test
 	public void writeStreamJson() throws Exception {
 
 		this.servletRequest.addHeader("Accept", "application/stream+json");
